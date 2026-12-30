@@ -45,6 +45,7 @@ log() {
 }
 
 # 종료 시 미완성 임시 백업 파일 자동 정리 (SIGKILL 제외, 잔여 파일은 다음 실행 시 정리)
+# shellcheck disable=SC2317,SC2329
 cleanup() {
     if [ -n "${TEMP_BACKUP_FILE:-}" ] && [ -e "$TEMP_BACKUP_FILE" ]; then
         rm -f "$TEMP_BACKUP_FILE"
@@ -73,9 +74,9 @@ compute_hash16() {
     printf '%s' "${digest:0:16}"
 }
 
-# 무손실·무충돌(단사) 파일명 접두사 생성:
-# - 일반 DB명(^[A-Za-z0-9][A-Za-z0-9._-]*$, 길이<=120, '--h' 미포함): 원문 그대로 유지 (예: ai_afterschool)
-# - 그 외 치환 필요 문자(+, 공백, 와일드카드, 선행 ./-/_ 등) 또는 '--h' 포함 시: 안전 스템 + '--h' + SHA-256 16자 부여
+# 파일명 접두사 충돌 회피 매핑:
+# - 일반 DB명(^[A-Za-z0-9][A-Za-z0-9._-]*$, 120바이트 이하, 개행 및 '--h' 미포함): 원문 그대로 유지 (예: ai_afterschool)
+# - 그 외 문자 포함, 120바이트 초과, 또는 '--h' 포함 시: 최대 120바이트 안전 스템 + '--h' + 원문 SHA-256 앞 16자리 접미사로 일반명과 형식을 분리
 resolve_safe_db_name() {
     local raw="$1"
     local LC_ALL=C
@@ -150,29 +151,20 @@ while [ "$SEQ" -le 9999 ]; do
         CANDIDATE="${BACKUP_DIR}/${SAFE_DB_NAME}-${DATE}.${SEQ_TAG}.sql.gz"
     fi
 
-    if ln "$TEMP_BACKUP_FILE" "$CANDIDATE" 2>/dev/null; then
+    # ln -T 단독 원자적 발행: 대상이 디렉터리여도 내부에 링크를 만들지 않으며 기존 파일 덮어쓰기가 불가능함
+    if ln -T "$TEMP_BACKUP_FILE" "$CANDIDATE" 2>/dev/null; then
         BACKUP_FILE="$CANDIDATE"
         rm -f "$TEMP_BACKUP_FILE"
         TEMP_BACKUP_FILE=""
         break
     elif [ -e "$CANDIDATE" ] || [ -L "$CANDIDATE" ]; then
-        # 동일 초에 이미 생성된 백업이 존재하면 덮어쓰지 않고 다음 순번(.0001~.9999) 부여
+        # 동일 초 파일 또는 동일 이름 디렉터리가 이미 존재하면 다음 순번(.0001~.9999)으로 회피
         SEQ=$((SEQ + 1))
         continue
     else
-        # 하드링크 미지원 파일시스템 폴백: 기존 파일 덮어쓰기 금지(mv -n) 후 이동 성공 여부 확인
-        mv -n "$TEMP_BACKUP_FILE" "$CANDIDATE"
-        if [ ! -e "$TEMP_BACKUP_FILE" ] && [ -e "$CANDIDATE" ]; then
-            BACKUP_FILE="$CANDIDATE"
-            TEMP_BACKUP_FILE=""
-            break
-        elif [ -e "$CANDIDATE" ] || [ -L "$CANDIDATE" ]; then
-            SEQ=$((SEQ + 1))
-            continue
-        else
-            log "ERROR: Failed to publish backup file to $CANDIDATE"
-            exit 1
-        fi
+        # 하드링크 미지원 파일시스템·권한·I/O 오류 시 비원자적 폴백 없이 즉시 실패(Fail-Closed)
+        log "ERROR: Atomic hardlink publish failed for $CANDIDATE (hardlink unsupported or I/O error)"
+        exit 1
     fi
 done
 
