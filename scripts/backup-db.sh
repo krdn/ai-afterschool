@@ -12,12 +12,13 @@ set -euo pipefail
 #   ./scripts/backup-db.sh
 #
 # Environment Variables:
-#   BACKUP_DIR     - Directory to store backup files (default: ./backups)
-#   DB_NAME        - Database name to backup (default: ai_afterschool)
-#   DB_USER        - Database user for pg_dump (default: postgres)
-#   DB_HOST        - Database host (default: localhost)
-#   DB_PORT        - Database port (default: 5432)
-#   RETENTION_DAYS - Number of days to keep backups (default: 30)
+#   BACKUP_DIR     - 백업 파일 저장 디렉터리 (기본값: ./backups)
+#   DB_NAME        - 백업 대상 데이터베이스 이름 (폴백: PGDATABASE, 기본값: ai_afterschool)
+#   DB_USER        - pg_dump 접속 사용자 (폴백: PGUSER, 기본값: postgres)
+#   DB_HOST        - 데이터베이스 호스트 (폴백: PGHOST, 기본값: localhost)
+#   DB_PORT        - 데이터베이스 포트 (폴백: PGPORT, 기본값: 5432)
+#   PGPASSWORD     - pg_dump/psql 표준 비밀번호 환경변수
+#   RETENTION_DAYS - 백업 보관 일수 (기본값: 30)
 #
 # Exit Codes:
 #   0 - Success
@@ -25,16 +26,13 @@ set -euo pipefail
 #   2 - Verification failed
 # =============================================================================
 
-# Environment variables with defaults
+# 기본 환경변수 설정 (DB_* 및 PostgreSQL 표준 PG* 환경변수 모두 지원)
 BACKUP_DIR="${BACKUP_DIR:-./backups}"
-DB_NAME="${DB_NAME:-ai_afterschool}"
-DB_USER="${DB_USER:-postgres}"
-DB_HOST="${DB_HOST:-localhost}"
-DB_PORT="${DB_PORT:-5432}"
+DB_NAME="${DB_NAME:-${PGDATABASE:-ai_afterschool}}"
+DB_USER="${DB_USER:-${PGUSER:-postgres}}"
+DB_HOST="${DB_HOST:-${PGHOST:-localhost}}"
+DB_PORT="${DB_PORT:-${PGPORT:-5432}}"
 RETENTION_DAYS="${RETENTION_DAYS:-30}"
-
-# Container name (adjust if using custom container name)
-POSTGRES_CONTAINER="${POSTGRES_CONTAINER:-ai-afterschool-postgres}"
 
 # Generate timestamp for backup filename
 DATE=$(date +%Y-%m-%d_%H-%M-%S)
@@ -48,7 +46,7 @@ log() {
 # Error handling
 trap 'log "ERROR: Script failed at line $LINENO"' ERR
 
-log "Starting database backup: $DB_NAME"
+log "Starting database backup: ${DB_NAME}@${DB_HOST}:${DB_PORT}"
 log "Backup file: $BACKUP_FILE"
 log "Retention period: $RETENTION_DAYS days"
 
@@ -56,12 +54,13 @@ log "Retention period: $RETENTION_DAYS days"
 mkdir -p "$BACKUP_DIR"
 log "Backup directory: $BACKUP_DIR"
 
-# Run pg_dump with compression
+# docker.sock 없이 내부 네트워크 pg_dump 클라이언트로 직접 백업 및 압축 수행
 log "Running pg_dump..."
-if docker exec "$POSTGRES_CONTAINER" pg_dump -U "$DB_USER" "$DB_NAME" | gzip > "$BACKUP_FILE"; then
+if pg_dump -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" | gzip > "$BACKUP_FILE"; then
     BACKUP_SIZE=$(du -h "$BACKUP_FILE" | cut -f1)
     log "Backup completed successfully: $BACKUP_FILE ($BACKUP_SIZE)"
 else
+    rm -f "$BACKUP_FILE"
     log "ERROR: Backup failed"
     exit 1
 fi
@@ -93,9 +92,9 @@ fi
 BACKUP_COUNT=$(ls -1 "$BACKUP_DIR"/${DB_NAME}-*.sql.gz 2>/dev/null | wc -l)
 log "Total backups in storage: $BACKUP_COUNT"
 
-# Verify database connectivity after backup
+# 백업 후 네트워크 psql 클라이언트로 데이터베이스 연결 상태 검증
 log "Verifying database connectivity..."
-if docker exec "$POSTGRES_CONTAINER" psql -U "$DB_USER" -d postgres -c "SELECT 1" > /dev/null 2>&1; then
+if psql -h "$DB_HOST" -p "$DB_PORT" -U "$DB_USER" -d "$DB_NAME" -c "SELECT 1" > /dev/null 2>&1; then
     log "Database connectivity verified"
 else
     log "ERROR: Database connectivity check failed"
