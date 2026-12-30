@@ -135,16 +135,16 @@ services:
       - ./backups:/backups
     environment:
       BACKUP_DIR: /backups
-      # docker.sock 마운트 없이 동일 내부 네트워크의 postgres 서비스로 직접 접속
+      # postgres·migrate·app 서비스와 동일한 DATABASE_* 변수 우선순위로 통일해 자격 증명 불일치 방지
       PGHOST: postgres
       PGPORT: "5432"
-      PGDATABASE: ${DATABASE_DB:-${POSTGRES_DB:-ai_afterschool}}
-      PGUSER: ${DATABASE_USER:-${POSTGRES_USER:-postgres}}
-      PGPASSWORD: ${DATABASE_PASSWORD:-${POSTGRES_PASSWORD:-postgres}}
+      PGDATABASE: ${DATABASE_DB:-ai_afterschool}
+      PGUSER: ${DATABASE_USER:-postgres}
+      PGPASSWORD: ${DATABASE_PASSWORD:-postgres}
       DB_HOST: postgres
       DB_PORT: "5432"
-      DB_NAME: ${DATABASE_DB:-${POSTGRES_DB:-ai_afterschool}}
-      DB_USER: ${DATABASE_USER:-${POSTGRES_USER:-postgres}}
+      DB_NAME: ${DATABASE_DB:-ai_afterschool}
+      DB_USER: ${DATABASE_USER:-postgres}
       RETENTION_DAYS: ${RETENTION_DAYS:-30}
     depends_on:
       postgres:
