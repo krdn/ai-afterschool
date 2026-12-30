@@ -34,28 +34,17 @@ DB_HOST="${DB_HOST:-${PGHOST:-localhost}}"
 DB_PORT="${DB_PORT:-${PGPORT:-5432}}"
 RETENTION_DAYS="${RETENTION_DAYS:-30}"
 
-# 파일명 인자 분리·경로 이탈·와일드카드(*, ?, [])·옵션 오인(-) 방지를 위해 접두사를 ASCII 안전 문자로 정규화
 BACKUP_DIR="${BACKUP_DIR%/}"
 BACKUP_DIR="${BACKUP_DIR:-/}"
-SAFE_DB_NAME="${DB_NAME//[^abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-]/_}"
-while [[ "$SAFE_DB_NAME" == [.-]* ]]; do
-    SAFE_DB_NAME="_${SAFE_DB_NAME#?}"
-done
-if [ -z "$SAFE_DB_NAME" ]; then
-    SAFE_DB_NAME="database"
-fi
-
-# 백업 파일 경로 및 동일 디렉터리 내 원자적 교체용 임시 파일 경로
-DATE=$(date +%Y-%m-%d_%H-%M-%S)
-BACKUP_FILE="${BACKUP_DIR}/${SAFE_DB_NAME}-${DATE}.sql.gz"
 TEMP_BACKUP_FILE=""
+BACKUP_FILE=""
 
 # Logging function
 log() {
     echo "[$(date +'%Y-%m-%d %H:%M:%S')] $*"
 }
 
-# 비정상 종료 시 미완성 임시 백업 파일 자동 정리
+# 종료 시 미완성 임시 백업 파일 자동 정리 (SIGKILL 제외, 잔여 파일은 다음 실행 시 정리)
 cleanup() {
     if [ -n "${TEMP_BACKUP_FILE:-}" ] && [ -e "$TEMP_BACKUP_FILE" ]; then
         rm -f "$TEMP_BACKUP_FILE"
@@ -64,19 +53,70 @@ cleanup() {
 trap cleanup EXIT
 trap 'log "ERROR: Script failed at line $LINENO"' ERR
 
+# 원문 DB_NAME의 SHA-256 앞 16자리 해시 계산 (Alpine BusyBox 및 GNU sha256sum 호환)
+compute_hash16() {
+    local input="$1"
+    local digest=""
+    if command -v sha256sum >/dev/null 2>&1; then
+        digest=$(printf '%s' "$input" | sha256sum)
+        digest="${digest%% *}"
+    elif command -v shasum >/dev/null 2>&1; then
+        digest=$(printf '%s' "$input" | shasum -a 256)
+        digest="${digest%% *}"
+    elif command -v openssl >/dev/null 2>&1; then
+        digest=$(printf '%s' "$input" | openssl dgst -sha256 -r)
+        digest="${digest%% *}"
+    else
+        log "ERROR: sha256sum utility is required for DB name hashing" >&2
+        exit 1
+    fi
+    printf '%s' "${digest:0:16}"
+}
+
+# 무손실·무충돌(단사) 파일명 접두사 생성:
+# - 일반 DB명(^[A-Za-z0-9][A-Za-z0-9._-]*$, 길이<=120, '--h' 미포함): 원문 그대로 유지 (예: ai_afterschool)
+# - 그 외 치환 필요 문자(+, 공백, 와일드카드, 선행 ./-/_ 등) 또는 '--h' 포함 시: 안전 스템 + '--h' + SHA-256 16자 부여
+resolve_safe_db_name() {
+    local raw="$1"
+    local LC_ALL=C
+    if [[ ${#raw} -le 120 && "$raw" != *$'\n'* && "$raw" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$raw" != *"--h"* ]]; then
+        printf '%s' "$raw"
+        return 0
+    fi
+
+    local sanitized="${raw//[^abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-]/_}"
+    while [[ "$sanitized" == [.-]* ]]; do
+        sanitized="_${sanitized#?}"
+    done
+    if [ -z "$sanitized" ]; then
+        sanitized="database"
+    fi
+    sanitized="${sanitized:0:120}"
+
+    local hash16
+    hash16=$(compute_hash16 "$raw")
+    printf '%s--h%s' "$sanitized" "$hash16"
+}
+
 if ! [[ "$RETENTION_DAYS" =~ ^[0-9]+$ ]]; then
     log "ERROR: Invalid RETENTION_DAYS value: $RETENTION_DAYS"
     exit 1
 fi
 
+SAFE_DB_NAME=$(resolve_safe_db_name "$DB_NAME")
+DATE=$(date +%Y-%m-%d_%H-%M-%S)
+TS_GLOB="[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9]-[0-9][0-9]-[0-9][0-9]"
+SEQ_GLOB="[0-9][0-9][0-9][0-9]"
+PRIMARY_CANDIDATE="${BACKUP_DIR}/${SAFE_DB_NAME}-${DATE}.sql.gz"
+
 log "Starting database backup: ${DB_NAME}@${DB_HOST}:${DB_PORT}"
-log "Backup file: $BACKUP_FILE"
+log "Backup prefix: $SAFE_DB_NAME (primary target: $PRIMARY_CANDIDATE)"
 log "Retention period: $RETENTION_DAYS days"
 
 # Create backup directory if it doesn't exist
 mkdir -p "$BACKUP_DIR"
 log "Backup directory: $BACKUP_DIR"
-TEMP_BACKUP_FILE="${BACKUP_DIR}/.${SAFE_DB_NAME}-${DATE}.$$.sql.gz.tmp"
+TEMP_BACKUP_FILE=$(mktemp "${BACKUP_DIR}/.${SAFE_DB_NAME}-${DATE}.sql.gz.tmp.XXXXXX")
 
 # 호스트 데몬 소켓 마운트 없이 내부 네트워크 pg_dump 클라이언트로 임시 파일에 먼저 백업 및 압축 수행
 log "Running pg_dump..."
@@ -93,7 +133,7 @@ if [ ! -s "$TEMP_BACKUP_FILE" ]; then
     exit 1
 fi
 
-# gzip 무결성 검증 통과 후 최종 파일명으로 원자적 교체(mv)
+# gzip 무결성 검증 통과 후 기존 백업을 덮어쓰지 않고 원자적으로 최종 경로 발행
 if ! gzip -t "$TEMP_BACKUP_FILE" 2>/dev/null; then
     rm -f "$TEMP_BACKUP_FILE"
     log "ERROR: Backup file integrity check failed"
@@ -101,23 +141,67 @@ if ! gzip -t "$TEMP_BACKUP_FILE" 2>/dev/null; then
 fi
 log "Backup file integrity verified"
 
-mv -f "$TEMP_BACKUP_FILE" "$BACKUP_FILE"
-TEMP_BACKUP_FILE=""
+SEQ=0
+while [ "$SEQ" -le 9999 ]; do
+    if [ "$SEQ" -eq 0 ]; then
+        CANDIDATE="$PRIMARY_CANDIDATE"
+    else
+        SEQ_TAG=$(printf '%04d' "$SEQ")
+        CANDIDATE="${BACKUP_DIR}/${SAFE_DB_NAME}-${DATE}.${SEQ_TAG}.sql.gz"
+    fi
+
+    if ln "$TEMP_BACKUP_FILE" "$CANDIDATE" 2>/dev/null; then
+        BACKUP_FILE="$CANDIDATE"
+        rm -f "$TEMP_BACKUP_FILE"
+        TEMP_BACKUP_FILE=""
+        break
+    elif [ -e "$CANDIDATE" ] || [ -L "$CANDIDATE" ]; then
+        # 동일 초에 이미 생성된 백업이 존재하면 덮어쓰지 않고 다음 순번(.0001~.9999) 부여
+        SEQ=$((SEQ + 1))
+        continue
+    else
+        # 하드링크 미지원 파일시스템 폴백: 기존 파일 덮어쓰기 금지(mv -n) 후 이동 성공 여부 확인
+        mv -n "$TEMP_BACKUP_FILE" "$CANDIDATE"
+        if [ ! -e "$TEMP_BACKUP_FILE" ] && [ -e "$CANDIDATE" ]; then
+            BACKUP_FILE="$CANDIDATE"
+            TEMP_BACKUP_FILE=""
+            break
+        elif [ -e "$CANDIDATE" ] || [ -L "$CANDIDATE" ]; then
+            SEQ=$((SEQ + 1))
+            continue
+        else
+            log "ERROR: Failed to publish backup file to $CANDIDATE"
+            exit 1
+        fi
+    fi
+done
+
+if [ -z "$BACKUP_FILE" ]; then
+    log "ERROR: Exhausted same-second collision slots for ${SAFE_DB_NAME}-${DATE}"
+    exit 1
+fi
+
 BACKUP_SIZE=$(du -h "$BACKUP_FILE" | cut -f1)
 log "Backup completed successfully: $BACKUP_FILE ($BACKUP_SIZE)"
 
-# 보관 주기가 지난 백업 파일 및 잔여 임시 파일 정리 (와일드카드 오매칭 방지)
+# 보관 주기가 지난 해당 DB 백업 파일 및 잔여 임시 파일만 정확히 정리 (접두사·타임스탬프 경계 고정)
 log "Cleaning up backups older than $RETENTION_DAYS days..."
-find "$BACKUP_DIR" -maxdepth 1 -type f -name ".${SAFE_DB_NAME}-*.sql.gz.tmp" -mtime +1 -delete 2>/dev/null || true
-DELETED_COUNT=$(find "$BACKUP_DIR" -maxdepth 1 -type f -name "${SAFE_DB_NAME}-*.sql.gz" -mtime +"$RETENTION_DAYS" -print -delete | wc -l | tr -d ' ')
+find "$BACKUP_DIR" -maxdepth 1 -type f \
+    -name ".${SAFE_DB_NAME}-${TS_GLOB}.sql.gz.tmp.??????" \
+    -mtime +1 -delete 2>/dev/null || true
+DELETED_COUNT=$(find "$BACKUP_DIR" -maxdepth 1 -type f \
+    \( -name "${SAFE_DB_NAME}-${TS_GLOB}.sql.gz" -o -name "${SAFE_DB_NAME}-${TS_GLOB}.${SEQ_GLOB}.sql.gz" \) \
+    -mtime +"$RETENTION_DAYS" -print -delete | wc -l | tr -d ' ')
 if [ "$DELETED_COUNT" -gt 0 ]; then
     log "Deleted $DELETED_COUNT old backup(s)"
 else
     log "No old backups to delete"
 fi
 
-# 현재 보관 중인 백업 개수 집계 (공백·글로빙 분절 및 ls 종료 코드 영향 방지)
-BACKUP_COUNT=$(find "$BACKUP_DIR" -maxdepth 1 -type f -name "${SAFE_DB_NAME}-*.sql.gz" | wc -l | tr -d ' ')
+# 현재 보관 중인 해당 DB 백업 개수만 집계 (타 DB 접두사 및 와일드카드 간섭 차단)
+BACKUP_COUNT=$(find "$BACKUP_DIR" -maxdepth 1 -type f \
+    \( -name "${SAFE_DB_NAME}-${TS_GLOB}.sql.gz" -o -name "${SAFE_DB_NAME}-${TS_GLOB}.${SEQ_GLOB}.sql.gz" \) \
+    | wc -l | tr -d ' ')
 log "Total backups in storage: $BACKUP_COUNT"
 
 # 백업 후 네트워크 psql 클라이언트로 데이터베이스 연결 상태 검증
