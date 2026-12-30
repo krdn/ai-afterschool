@@ -30,8 +30,8 @@ services:
     volumes:
       - minio_data:/data
     ports:
-      - "9002:9000"
-      - "9003:9001"
+      - "127.0.0.1:9002:9000"
+      - "127.0.0.1:9003:9001"
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
       interval: 30s
@@ -78,7 +78,7 @@ services:
     image: ai-afterschool:${VERSION:-latest}
     container_name: ai-afterschool-app
     ports:
-      - "3001:3000"
+      - "127.0.0.1:3001:3000"
     environment:
       NODE_ENV: production
       DATABASE_URL: postgresql://${DATABASE_USER:-postgres}:${DATABASE_PASSWORD:-postgres}@postgres:5432/${DATABASE_DB:-ai_afterschool}?connection_limit=10
@@ -128,22 +128,28 @@ services:
         order: start-first
 
   db-backup:
-    image: alpine:latest
+    image: postgres:16-alpine
     container_name: ai-afterschool-db-backup
     volumes:
       - ./scripts/backup-db.sh:/usr/local/bin/backup-db.sh:ro
       - ./backups:/backups
-      - /var/run/docker.sock:/var/run/docker.sock:ro
     environment:
       BACKUP_DIR: /backups
-      DB_NAME: ${POSTGRES_DB:-ai_afterschool}
-      DB_USER: ${POSTGRES_USER:-postgres}
+      # postgres·migrate·app 서비스와 동일한 DATABASE_* 변수 우선순위로 통일해 자격 증명 불일치 방지
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: ${DATABASE_DB:-ai_afterschool}
+      PGUSER: ${DATABASE_USER:-postgres}
+      PGPASSWORD: ${DATABASE_PASSWORD:-postgres}
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: ${DATABASE_DB:-ai_afterschool}
+      DB_USER: ${DATABASE_USER:-postgres}
       RETENTION_DAYS: ${RETENTION_DAYS:-30}
-      POSTGRES_CONTAINER: ai-afterschool-postgres
     depends_on:
       postgres:
         condition: service_healthy
-    command: sh -c "echo '0 2 * * * /usr/local/bin/backup-db.sh >> /var/log/backup.log 2>&1' | crond -f -l 2"
+    command: sh -c "echo '0 2 * * * /usr/local/bin/backup-db.sh >> /var/log/backup.log 2>&1' > /etc/crontabs/root && exec crond -f -l 2"
     restart: unless-stopped
     networks:
       - internal
